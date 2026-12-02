@@ -25,7 +25,7 @@ networks:
 x-fl-common: &fl-common
   restart: unless-stopped
   depends_on:
-    emqx:
+    emqx-broker:
       condition: service_healthy
   env_file: .env           # pulls MQTT_BROKER_HOST, topics, hyperparams…
   networks:
@@ -40,7 +40,7 @@ x-client-volumes: &client-volumes
 services:
 
   # ── EMQX Broker ────────────────────────────────────────────────────────────
-  emqx:
+  emqx-broker:
     image: emqx/emqx:5.7.0
     container_name: emqx_broker
     restart: unless-stopped
@@ -64,26 +64,34 @@ services:
       retries: 10
       start_period: 30s
     networks:
-      - fl_net
+      fl_net:
+        aliases:
+          - emqx
 
-  # ── FL Server ───────────────────────────────────────────────────────────────
-  fl_server:
+  # ── RSU / Regional Edge Server ──────────────────────────────────────────────
+  rsu-server:
     <<: *fl-common
     image: fl-mqtt-edge:latest
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: fl_server
+    container_name: rsu-server
     command: ["python", "fl_server.py"]
     environment:
-      CLIENT_ID: "fl_server"
+      CLIENT_ID: "rsu_server"
+    depends_on:
+      emqx-broker:
+        condition: service_healthy
+      gtsrb-init:
+        condition: service_completed_successfully
     volumes:
       - ./server:/app
       - ./shared:/shared:ro
       - ./config.py:/app/config.py:ro
+      - ./data:/app/data:ro
 
-  # ── One-time MNIST download ─────────────────────────────────────────────────
-  dataset_init:
+  # ── One-time GTSRB download shared by the RSU and all vehicles ───────────────
+  gtsrb-init:
     image: fl-mqtt-edge:latest
     command: ["python", "prepare_data.py"]
     volumes:
@@ -91,58 +99,58 @@ services:
       - ./data:/data
     restart: "no"
 
-  # ── FL Client 1 ─────────────────────────────────────────────────────────────
-  fl_client_1:
+  # ── Connected Vehicle 1 ─────────────────────────────────────────────────────
+  vehicle-1:
     <<: *fl-common
     image: fl-mqtt-edge:latest
-    container_name: fl_client_1
+    container_name: vehicle-1
     command: ["python", "fl_client.py"]
     cpus: ${CLIENT_CPU_LIMIT:-0.5}
     depends_on:
-      emqx:
+      emqx-broker:
         condition: service_healthy
-      dataset_init:
+      gtsrb-init:
         condition: service_completed_successfully
     environment:
-      CLIENT_ID: "fl_client_1"
+      CLIENT_ID: "vehicle_1"
       DATA_PARTITION_ID: "0"       # overrides .env default
       OMP_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
       MKL_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
     volumes: *client-volumes
 
-  # ── FL Client 2 ─────────────────────────────────────────────────────────────
-  fl_client_2:
+  # ── Connected Vehicle 2 ─────────────────────────────────────────────────────
+  vehicle-2:
     <<: *fl-common
     image: fl-mqtt-edge:latest
-    container_name: fl_client_2
+    container_name: vehicle-2
     command: ["python", "fl_client.py"]
     cpus: ${CLIENT_CPU_LIMIT:-0.5}
     depends_on:
-      emqx:
+      emqx-broker:
         condition: service_healthy
-      dataset_init:
+      gtsrb-init:
         condition: service_completed_successfully
     environment:
-      CLIENT_ID: "fl_client_2"
+      CLIENT_ID: "vehicle_2"
       DATA_PARTITION_ID: "1"
       OMP_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
       MKL_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
     volumes: *client-volumes
 
-  # ── FL Client 3 ─────────────────────────────────────────────────────────────
-  fl_client_3:
+  # ── Connected Vehicle 3 ─────────────────────────────────────────────────────
+  vehicle-3:
     <<: *fl-common
     image: fl-mqtt-edge:latest
-    container_name: fl_client_3
+    container_name: vehicle-3
     command: ["python", "fl_client.py"]
     cpus: ${CLIENT_CPU_LIMIT:-0.5}
     depends_on:
-      emqx:
+      emqx-broker:
         condition: service_healthy
-      dataset_init:
+      gtsrb-init:
         condition: service_completed_successfully
     environment:
-      CLIENT_ID: "fl_client_3"
+      CLIENT_ID: "vehicle_3"
       DATA_PARTITION_ID: "2"
       OMP_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
       MKL_NUM_THREADS: ${TORCH_NUM_THREADS:-1}

@@ -1,200 +1,149 @@
-# Dynamic Pub/Sub Federated Learning Middleware
+# Collaborative Traffic Sign Recognition over MQTT
 
-A local Docker Compose prototype for federated learning with MQTT. One EMQX
-broker connects a central aggregation server to three training clients. Clients
-train a CNN on local MNIST partitions and send model updates—not image data—to
-the server for weighted Federated Averaging (FedAvg).
+A Docker Compose prototype for **Collaborative Traffic Sign Recognition under
+Dynamic Node Churn**. Connected vehicles train locally on CPU-only GTSRB
+partitions and send model updates to an RSU / regional edge server for weighted
+Federated Averaging (FedAvg). EMQX routes MQTT messages and publishes Last Will
+and Testament (LWT) messages; it does not aggregate models.
 
 ## Architecture
 
 ```text
-                       Docker Compose network
-                   ┌──────────────────────────┐
-                   │                          │
-                   │   requirements/model     │
-             ┌─────▼─────┐              ┌─────┴────┐
-             │  EMQX     │◄────────────►│ FL server│
-             │  broker  │ updates/join  │  FedAvg  │
-             └─────▲─────┘              └──────────┘
-                   │
-             ┌─────┴─────────────────────┐
-             │             │              │
-        ┌────▼────┐  ┌─────▼───┐    ┌─────▼───┐
-        │ Client 1│  │ Client 2│    │ Client 3│
-        │ shard 0 │  │ shard 1 │    │ shard 2 │
-        └─────────┘  └─────────┘    └─────────┘
+                      Docker Compose network
+                  ┌──────────────────────────┐
+                  │                          │
+                  │ requirements / weights  │
+            ┌─────▼────────┐           ┌─────┴──────┐
+            │ emqx-broker  │◄─────────►│ rsu-server │
+            │ MQTT gateway│ joins /    │ weighted   │
+            └─────▲────────┘ updates    │ FedAvg     │
+                  │                     └────────────┘
+          ┌───────┼────────┐
+      ┌───┴────┐ ┌┴────────┐ ┌┴────────┐
+      │vehicle-1│ │vehicle-2│ │vehicle-3│
+      │ shard 0 │ │ shard 1 │ │ shard 2 │
+      └─────────┘ └─────────┘ └─────────┘
 ```
 
-Compose starts EMQX, the FL server, three FL clients, and a one-shot MNIST
-initializer. The server builds the shared `fl-mqtt-edge:latest` image from the
-root `Dockerfile`; the other FL services reuse it.
+Compose starts the broker, RSU, three vehicles, and a one-shot GTSRB
+initializer. The initializer downloads the train and test splits once into the
+shared host `./data` directory. Vehicles mount that directory read-only and use
+deterministic, non-overlapping shards of the training split.
 
-## Project Layout
+## Quick Start
 
-```text
-.
-├── docker-compose.yml       # Broker, server, clients, and dataset initializer
-├── Dockerfile               # Shared CPU-only FL image
-├── .dockerignore
-├── .env                     # Runtime configuration
-├── config.py                # Central Python configuration
-├── data/                    # Host dataset directory, populated on first run
-├── shared/
-│   └── mqtt_client.py       # Shared MQTT transport
-├── client/
-│   ├── fl_client.py         # Client model, partitioning, training, updates
-│   ├── prepare_data.py      # Downloads MNIST train and test splits
-│   └── requirements.txt
-└── server/
-    ├── fl_server.py         # Global model and FedAvg aggregation
-    └── requirements.txt
-```
-
-The source, shared MQTT helper, central config, and dataset are mounted into
-the relevant containers. Client CPU and PyTorch thread limits are configurable
-in `.env`.
-
-## Requirements and Quick Start
-
-- Docker Desktop with the Linux container engine running.
-- Internet access on the first run to download the image dependencies and MNIST.
-
-From the project directory, start the system:
+Requirements: Docker Desktop with the Linux container engine and internet access
+on the first run to download the container dependencies and GTSRB.
 
 ```powershell
 docker compose up --build
 ```
 
-The first build installs the CPU-only PyTorch dependencies and can take several
-minutes. `dataset_init` downloads MNIST into the host `./data` folder; clients
-wait for that initializer to finish before starting. Later runs reuse the
-downloaded dataset.
-
-To inspect service status or follow logs from another terminal:
+The initial image build and GTSRB download may take several minutes. Inspect
+service status and structured logs with:
 
 ```powershell
 docker compose ps
-docker compose logs -f fl_server fl_client_1 fl_client_2 fl_client_3
+docker compose logs -f rsu-server vehicle-1 vehicle-2 vehicle-3
 ```
 
-Open the EMQX dashboard at <http://localhost:18083>. Its development
-credentials are configured by `EMQX_DASHBOARD_USER` and
-`EMQX_DASHBOARD_PASSWORD` in `.env`.
+Open the EMQX dashboard at <http://localhost:18083>. Dashboard credentials are
+configured in `.env`.
 
-Press **Ctrl+C** in the `docker compose up` terminal to stop the services.
-Federated rounds continue automatically while the services are running.
+## Churn Experiments
 
-## MNIST Data and Partitions
+- **Baseline:** Start all services and observe repeated federated rounds.
+- **Graceful leave and rejoin:** Stop a vehicle, then start it again:
 
-`client/prepare_data.py` downloads both MNIST splits:
+  ```powershell
+  docker compose stop vehicle-3
+  docker compose up -d vehicle-3
+  ```
 
-- **Training split:** 60,000 labeled images. This is the only split currently
-  used for client training.
-- **Test split:** 10,000 labeled images. It is downloaded but is not currently
-  used for model evaluation.
-- **Validation split:** The project does not currently create one.
+  The vehicle publishes `fl/leave` on SIGTERM and registers again after
+  reconnecting.
+- **Tunnel drop:** Abruptly kill a vehicle container:
 
-All clients mount the same host `./data` folder read-only. Each client
-deterministically selects a different, non-overlapping 20,000-example subset
-of the 60,000 training examples using its `DATA_PARTITION_ID` and the shared
-`PARTITION_SEED`. This is a federated-learning simulation: the code uses
-different client subsets, but the dataset files are physically present in a
-shared host folder and are not isolated per client.
+  ```powershell
+  docker kill vehicle-3
+  ```
 
-The MNIST images and labels are not published over MQTT. The clients read
-their local subsets from the mounted dataset and transmit model parameters
-and training metadata.
+  EMQX publishes its configured LWT on `fl/leave`. The RSU removes the vehicle
+  from the active round and either proceeds with remaining participants or
+  cancels the round if fewer than the required minimum remain. Restart it with
+  `docker compose up -d vehicle-3`.
 
-## MQTT Topics and Message Flow
+## Dataset and Model
+
+GTSRB images are resized to `32 x 32` RGB and normalized to `[-1, 1]`. The
+lightweight `SimpleCNN` takes `[3, 32, 32]` input and predicts 43 traffic sign
+classes. The same shared `./data` mount is used by the vehicles for training
+and by the RSU for test-set accuracy evaluation.
+
+The training split is deterministically shuffled and divided into
+`TOTAL_CLIENTS` disjoint shards using `PARTITION_SEED`. Each vehicle reports its
+`samples_count` when joining. The RSU rejects registrations below
+`MIN_LOCAL_SAMPLES`. Images and labels remain in the shared data directory;
+only model weights and training metadata are sent over MQTT.
+
+## MQTT Topics and Payloads
 
 | Topic | Publisher | Subscriber | Content |
 |---|---|---|---|
-| `fl/system/requirements` | Server | Clients | Retained training configuration |
-| `fl/clients/join` | Clients | Server | Client ID, partition ID, and device |
-| `fl/clients/leave` | Clients / EMQX LWT | Server | Graceful or unexpected departure |
-| `fl/model/global_parameters/<round_id>` | Server | Clients | Serialized global model weights |
-| `fl/clients/updates/<round_id>/weights/<client_id>` | Client | Server | Serialized local model weights |
-| `fl/clients/updates/<round_id>/meta/<client_id>` | Client | Server | Sample count, loss, accuracy, and IDs |
+| `fl/requirements` | RSU | Vehicles | Retained JSON task and training metadata |
+| `fl/join` | Vehicles | RSU | `client_id`, `samples_count`, `status`, partition metadata |
+| `fl/leave` | Vehicles / EMQX LWT | RSU | Graceful or unexpected departure |
+| `fl/global-weights/<round_id>` | RSU | Vehicles | Serialized global model weights |
+| `fl/updates/<round_id>/weights/<client_id>` | Vehicle | RSU | Serialized local model weights |
+| `fl/updates/<round_id>/meta/<client_id>` | Vehicle | RSU | Sample count, loss, accuracy, and IDs |
 
-A round proceeds as follows:
+The retained `fl/requirements` JSON includes task ID
+`traffic_sign_recognition_v1`, `input_shape: [3, 32, 32]`, `num_classes: 43`,
+`min_local_samples`, `local_epochs`, and `round_timeout_sec`.
 
-1. The server publishes retained training requirements. A client initializes
-   its model and training partition, then registers with the server.
-2. When at least `MIN_CLIENTS_FOR_ROUND` clients have joined, the server sends
-   the current global weights with a unique round ID.
-3. Each client loads those weights and trains locally for `LOCAL_EPOCHS`.
-   Training runs on a worker thread so MQTT callbacks can keep processing
-   messages.
-4. Each client publishes its weights and metadata on topics containing both
-   the round ID and client ID. The server ignores stale or unexpected updates.
-5. The server applies sample-count-weighted FedAvg and starts the next round.
+## Round Lifecycle
 
-The round-specific topics keep updates from different clients and rounds from
-being confused. A round timeout defaults to 900 seconds. If it expires, the
-server aggregates only complete updates when at least the configured minimum
-number of clients have responded; otherwise it discards that round.
+1. The RSU publishes retained requirements. A vehicle prepares its local
+   partition and joins with its local sample count.
+2. When at least `MIN_CLIENTS_FOR_ROUND` valid vehicles are active, the RSU
+   broadcasts global weights with a unique round ID.
+3. Vehicles train locally for `LOCAL_EPOCHS` and publish weights plus metadata.
+   Training runs on a worker thread so MQTT callbacks remain responsive.
+4. The RSU computes sample-count-weighted FedAvg. After each completed round it
+   logs the elapsed time and asynchronously evaluates the global model on the
+   GTSRB test split.
+5. A graceful leave or LWT removes that vehicle from both the active set and
+   current round. If the remaining round participants cannot meet the minimum,
+   the round is cancelled instead of waiting for the departed vehicle.
 
-## Federated Averaging
+If `round_timeout_sec` elapses, the RSU aggregates complete updates if the
+minimum number of vehicles has responded; otherwise it discards the round and
+waits for sufficient participation.
 
-The server weights each client's model by the number of local training samples
-represented by its update:
+## Configuration and Logs
 
-$$w_{\mathrm{global}} = \sum_{i=1}^{K} \frac{n_i}{N} w_i,
-\qquad N = \sum_{i=1}^{K} n_i$$
-
-Here, $K$ is the number of updates included in the round, $w_i$ is client
-$i$'s locally trained model, and $n_i$ is that client's sample count.
-
-## CPU and Training Configuration
-
-The shared image uses CPU-only PyTorch. By default, each client is limited to
-one CPU core's half (`CLIENT_CPU_LIMIT=0.5`) and one PyTorch intra-op thread
-(`TORCH_NUM_THREADS=1`). Across three clients, the Compose CPU limit totals at
-most 1.5 cores. Adjust these values in `.env`; tighter limits reduce CPU use
-but can make rounds take longer.
-
-Other useful `.env` settings include:
+Configuration is centralized in `config.py` and may be overridden by
+environment variables in `.env`.
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `TOTAL_CLIENTS` | `3` | Number of configured clients |
-| `MIN_CLIENTS_FOR_ROUND` | `2` | Minimum joined clients needed to start a round |
-| `AGGREGATION_TIMEOUT_S` | `900` | Maximum wait for a round's client updates |
-| `LOCAL_EPOCHS` | `3` | Local passes over each client's partition |
-| `BATCH_SIZE` | `32` | Client training batch size |
+| `TOTAL_CLIENTS` | `3` | Number of configured dataset partitions |
+| `MIN_CLIENTS_FOR_ROUND` | `2` | Minimum participants required to start or aggregate |
+| `MIN_LOCAL_SAMPLES` | `100` | Minimum vehicle shard size accepted at join |
+| `ROUND_TIMEOUT_SEC` | `900` | Maximum wait for a round |
+| `LOCAL_EPOCHS` | `3` | Local training passes per round |
+| `BATCH_SIZE` | `32` | Training and evaluation batch size |
 | `LEARNING_RATE` | `0.01` | SGD learning rate |
 | `MOMENTUM` | `0.9` | SGD momentum |
-| `PARTITION_SEED` | `42` | Seed used to create reproducible partitions |
+| `PARTITION_SEED` | `42` | Reproducible dataset partition seed |
 
-With `MIN_CLIENTS_FOR_ROUND=2`, a round may start with two clients if the third
-has not joined yet. Set it to `3` if a round must wait for all three clients.
+Logs include timestamps, vehicle join/leave/LWT events, active vehicle IDs,
+round numbers, completion duration, and global accuracy. The client CPU limit
+and PyTorch thread count can be tuned with `CLIENT_CPU_LIMIT` and
+`TORCH_NUM_THREADS`.
 
-## MQTT Broker Security
+## Local Prototype Security
 
-The Compose setup is intended for local development. Do not expose the broker
-or dashboard publicly with development credentials. EMQX 5.7 reports
-`EMQX_AUTHENTICATION__ENABLE` as an unknown environment variable; it is not a
-supported way to turn MQTT authentication on or off. Configure an MQTT
-authenticator using EMQX 5.7's supported Dashboard or configuration workflow
-before deploying beyond a local prototype. The development Erlang cookie
-warning should also be addressed before using EMQX in a cluster or production.
-
-TLS and authentication are not configured for the FL clients in this
-prototype.
-
-## LWT (Last Will and Testament)
-
-Each MQTT client registers a Last Will on `fl/clients/leave`. If it loses its
-connection unexpectedly, EMQX publishes the will so the server can remove the
-client from the active set. On a graceful shutdown, the client publishes a
-departure message before disconnecting.
-
-## Possible Extensions
-
-- Use the downloaded MNIST test split to report model accuracy after each
-  round.
-- Add a validation split for development-time model selection.
-- Replace the `SimpleCNN` model in both client and server.
-- Store client datasets separately if strict data isolation is required.
-- Implement and test EMQX authentication and TLS for non-local deployments.
-- Replace the IID partitioner with a non-IID split for heterogeneous data.
+This Compose setup is for local development. Do not expose the broker or
+dashboard publicly with development credentials. TLS and MQTT authentication
+are not configured for the FL nodes.

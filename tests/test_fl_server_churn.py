@@ -1,0 +1,97 @@
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "server"))
+sys.path.insert(0, str(ROOT / "shared"))
+sys.path.insert(0, str(ROOT))
+
+import config
+from fl_server import FLServer
+
+
+def make_server() -> FLServer:
+    server = object.__new__(FLServer)
+    server.min_clients = 2
+    server.fl_round = 1
+    server.active_clients = {}
+    server._active_round_id = None
+    server._round_clients = set()
+    server._update_weights = {}
+    server._update_meta = {}
+    server._round_start_ts = None
+    return server
+
+
+class FLServerChurnTests(unittest.TestCase):
+    def test_join_rejects_insufficient_samples(self) -> None:
+        server = make_server()
+        server.min_clients = 10
+        server._start_round = Mock()
+
+        server._handle_join({
+            "client_id": "vehicle_1",
+            "samples_count": config.MIN_LOCAL_SAMPLES - 1,
+        })
+
+        self.assertNotIn("vehicle_1", server.active_clients)
+        server._start_round.assert_not_called()
+
+        server._handle_join({
+            "client_id": "vehicle_1",
+            "samples_count": config.MIN_LOCAL_SAMPLES,
+        })
+
+        self.assertIn("vehicle_1", server.active_clients)
+
+    def test_lwt_removes_departed_vehicle_before_aggregation(self) -> None:
+        server = make_server()
+        server.active_clients = {
+            "vehicle_1": {"samples_count": 10},
+            "vehicle_2": {"samples_count": 20},
+            "vehicle_3": {"samples_count": 30},
+        }
+        server._active_round_id = "round-1"
+        server._round_clients = {"vehicle_1", "vehicle_2", "vehicle_3"}
+        server._update_weights = {
+            "vehicle_1": b"weights-1",
+            "vehicle_2": b"weights-2",
+        }
+        server._update_meta = {
+            "vehicle_1": {"num_samples": 10},
+            "vehicle_2": {"num_samples": 20},
+        }
+        server._aggregate = Mock()
+
+        server._handle_leave({
+            "client_id": "vehicle_3",
+            "reason": "unexpected_disconnect",
+        })
+
+        self.assertNotIn("vehicle_3", server.active_clients)
+        self.assertEqual(server._round_clients, {"vehicle_1", "vehicle_2"})
+        server._aggregate.assert_called_once_with({"vehicle_1", "vehicle_2"})
+
+    def test_round_is_cancelled_when_departure_leaves_too_few_vehicles(self) -> None:
+        server = make_server()
+        server.active_clients = {
+            "vehicle_1": {"samples_count": 10},
+            "vehicle_2": {"samples_count": 20},
+        }
+        server._active_round_id = "round-1"
+        server._round_clients = {"vehicle_1", "vehicle_2"}
+
+        server._handle_leave({
+            "client_id": "vehicle_2",
+            "reason": "graceful_disconnect",
+        })
+
+        self.assertIsNone(server._active_round_id)
+        self.assertEqual(server._round_clients, set())
+        self.assertEqual(set(server.active_clients), {"vehicle_1"})
+
+
+if __name__ == "__main__":
+    unittest.main()
