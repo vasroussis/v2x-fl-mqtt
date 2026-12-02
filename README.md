@@ -30,6 +30,57 @@ initializer. The initializer downloads the train and test splits once into the
 shared host `./data` directory. Vehicles mount that directory read-only and use
 deterministic, non-overlapping shards of the training split.
 
+## System Characteristics
+
+### Roles and coordination
+
+The design uses centralized round coordination with decentralized local
+training. The RSU maintains the active-vehicle registry, selects the
+participants for each round, broadcasts the current model, and performs
+weighted FedAvg. EMQX is only the MQTT transport gateway: it routes messages
+and publishes configured LWT messages, but it does not select participants or
+aggregate model updates.
+
+Rounds are synchronous with respect to their selected cohort. The RSU snapshots
+the active vehicles when a round starts; vehicles that join during that round
+are eligible for the next one. A round starts when at least
+`MIN_CLIENTS_FOR_ROUND` valid vehicles are registered.
+
+### Communication and participation
+
+Control messages and update metadata are JSON over MQTT. Serialized model
+weights are sent as binary payloads on round- and vehicle-specific topics.
+Topics use QoS 1, and the requirements document is retained so a newly
+connected vehicle can receive the current task configuration. Raw images and
+labels are not transmitted.
+
+Vehicles may leave gracefully or disappear unexpectedly. A graceful shutdown
+publishes a leave event; an unexpected connection loss causes EMQX to publish
+the vehicle's LWT. The RSU removes a departing vehicle from the current round:
+it can aggregate once enough remaining participants have submitted updates, or
+cancel the round if the minimum cannot be met. At the round deadline, complete
+updates are aggregated only if at least the minimum number of vehicles have
+responded; otherwise the round is discarded.
+
+### Data, compute, and evaluation
+
+Each configured vehicle trains on a deterministic, disjoint shard of the GTSRB
+training split. This is a simulation of per-vehicle data ownership, not strict
+data isolation: all containers can access the same host dataset directory, and
+the shard assignment is performed in client code. Training runs on CPU in the
+provided image; each vehicle is limited to 0.5 CPU by default and one PyTorch
+thread. The RSU evaluates the global model on the GTSRB test split after
+aggregation and logs accuracy asynchronously.
+
+### Prototype boundaries
+
+Compose defines three vehicle services; churn experiments stop, restart, or
+kill these configured vehicles rather than automatically discovering or
+creating arbitrary vehicles. The active registry, round state, and global model
+are held in RSU memory and are not checkpointed. The shared dataset mount is
+for convenience in this local prototype and does not provide production-grade
+privacy or storage isolation. MQTT authentication and TLS are not configured.
+
 ## Quick Start
 
 Requirements: Docker Desktop with the Linux container engine and internet access
