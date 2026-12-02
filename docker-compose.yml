@@ -1,0 +1,149 @@
+﻿# =============================================================================
+#  Dynamic Pub/Sub Federated Learning Middleware
+#  docker-compose.yml
+#
+#  Key changes vs. v1
+#  ------------------
+#  * env_file: .env  ->  all services inherit shared settings automatically.
+#  * ./shared is mounted as /shared into every FL container (no duplication).
+#  * ./config.py is mounted as /app/config.py (single config source).
+#  * PYTHONPATH=/shared:/app wires up the cross-package imports.
+#  * Per-client DATA_PARTITION_ID overrides the global .env default.
+# =============================================================================
+
+volumes:
+  emqx_data:
+  emqx_log:
+
+networks:
+  fl_net:
+    driver: bridge
+
+# ---------------------------------------------------------------------------
+# Re-usable YAML anchors (DRY)
+# ---------------------------------------------------------------------------
+x-fl-common: &fl-common
+  restart: unless-stopped
+  depends_on:
+    emqx:
+      condition: service_healthy
+  env_file: .env           # pulls MQTT_BROKER_HOST, topics, hyperparams…
+  networks:
+    - fl_net
+
+x-client-volumes: &client-volumes
+  - ./client:/app          # hot-reload source during development
+  - ./shared:/shared:ro    # shared transport layer (read-only)
+  - ./config.py:/app/config.py:ro  # centralized config (read-only)
+  - ./data:/app/data:ro    # shared dataset volume
+
+services:
+
+  # ── EMQX Broker ────────────────────────────────────────────────────────────
+  emqx:
+    image: emqx/emqx:5.7.0
+    container_name: emqx_broker
+    restart: unless-stopped
+    ports:
+      - "1883:1883"    # MQTT plaintext
+      - "8883:8883"    # MQTT over TLS
+      - "8083:8083"    # MQTT over WebSocket
+      - "18083:18083"  # EMQX Dashboard  ->  http://localhost:18083
+    environment:
+      EMQX_DASHBOARD__DEFAULT_USERNAME: ${EMQX_DASHBOARD_USER:-admin}
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: ${EMQX_DASHBOARD_PASSWORD:-public}
+      EMQX_MQTT__MAX_PACKET_SIZE: "10485760"
+      EMQX_MQTT__KEEPALIVE_MULTIPLIER: "1.5"
+    volumes:
+      - emqx_data:/opt/emqx/data
+      - emqx_log:/opt/emqx/log
+    healthcheck:
+      test: ["CMD", "emqx", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - fl_net
+
+  # ── FL Server ───────────────────────────────────────────────────────────────
+  fl_server:
+    <<: *fl-common
+    image: fl-mqtt-edge:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fl_server
+    command: ["python", "fl_server.py"]
+    environment:
+      CLIENT_ID: "fl_server"
+    volumes:
+      - ./server:/app
+      - ./shared:/shared:ro
+      - ./config.py:/app/config.py:ro
+
+  # ── One-time MNIST download ─────────────────────────────────────────────────
+  dataset_init:
+    image: fl-mqtt-edge:latest
+    command: ["python", "prepare_data.py"]
+    volumes:
+      - ./client:/app:ro
+      - ./data:/data
+    restart: "no"
+
+  # ── FL Client 1 ─────────────────────────────────────────────────────────────
+  fl_client_1:
+    <<: *fl-common
+    image: fl-mqtt-edge:latest
+    container_name: fl_client_1
+    command: ["python", "fl_client.py"]
+    cpus: ${CLIENT_CPU_LIMIT:-0.5}
+    depends_on:
+      emqx:
+        condition: service_healthy
+      dataset_init:
+        condition: service_completed_successfully
+    environment:
+      CLIENT_ID: "fl_client_1"
+      DATA_PARTITION_ID: "0"       # overrides .env default
+      OMP_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
+    volumes: *client-volumes
+
+  # ── FL Client 2 ─────────────────────────────────────────────────────────────
+  fl_client_2:
+    <<: *fl-common
+    image: fl-mqtt-edge:latest
+    container_name: fl_client_2
+    command: ["python", "fl_client.py"]
+    cpus: ${CLIENT_CPU_LIMIT:-0.5}
+    depends_on:
+      emqx:
+        condition: service_healthy
+      dataset_init:
+        condition: service_completed_successfully
+    environment:
+      CLIENT_ID: "fl_client_2"
+      DATA_PARTITION_ID: "1"
+      OMP_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
+    volumes: *client-volumes
+
+  # ── FL Client 3 ─────────────────────────────────────────────────────────────
+  fl_client_3:
+    <<: *fl-common
+    image: fl-mqtt-edge:latest
+    container_name: fl_client_3
+    command: ["python", "fl_client.py"]
+    cpus: ${CLIENT_CPU_LIMIT:-0.5}
+    depends_on:
+      emqx:
+        condition: service_healthy
+      dataset_init:
+        condition: service_completed_successfully
+    environment:
+      CLIENT_ID: "fl_client_3"
+      DATA_PARTITION_ID: "2"
+      OMP_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
+    volumes: *client-volumes

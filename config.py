@@ -1,0 +1,73 @@
+﻿# =============================================================================
+#  config.py  –  Centralized configuration for the FL Middleware
+#
+#  This file is the SINGLE SOURCE OF TRUTH for every setting in the system.
+#  Values are read from environment variables (injected via .env / docker-compose),
+#  with sensible defaults so the code also runs locally without Docker.
+#
+#  Mount path inside containers: /app/config.py
+#  Import anywhere with:  import config
+# =============================================================================
+
+from __future__ import annotations
+
+import os
+
+# ---------------------------------------------------------------------------
+# MQTT Broker
+# ---------------------------------------------------------------------------
+MQTT_BROKER_HOST: str = os.getenv("MQTT_BROKER_HOST", "localhost")
+MQTT_BROKER_PORT: int = int(os.getenv("MQTT_BROKER_PORT", "1883"))
+MQTT_BROKER_PORT_TLS: int = int(os.getenv("MQTT_BROKER_PORT_TLS", "8883"))
+MQTT_BROKER_PORT_WS: int = int(os.getenv("MQTT_BROKER_PORT_WS", "8083"))
+MQTT_KEEPALIVE: int = int(os.getenv("MQTT_KEEPALIVE", "60"))
+
+# ---------------------------------------------------------------------------
+# MQTT Topic Hierarchy  (edit here → propagates to all nodes automatically)
+# ---------------------------------------------------------------------------
+TOPIC_REQUIREMENTS:  str = os.getenv("TOPIC_REQUIREMENTS",  "fl/system/requirements")
+TOPIC_JOIN:          str = os.getenv("TOPIC_JOIN",          "fl/clients/join")
+TOPIC_LEAVE:         str = os.getenv("TOPIC_LEAVE",         "fl/clients/leave")
+TOPIC_GLOBAL_PARAMS: str = os.getenv("TOPIC_GLOBAL_PARAMS", "fl/model/global_parameters")
+TOPIC_LOCAL_UPDATE:  str = os.getenv("TOPIC_LOCAL_UPDATE",  "fl/clients/updates")
+
+# ---------------------------------------------------------------------------
+# QoS levels
+# ---------------------------------------------------------------------------
+QOS_AT_MOST_ONCE:  int = 0   # fire-and-forget   (heartbeats / metrics)
+QOS_AT_LEAST_ONCE: int = 1   # reliable delivery (join / leave / params)
+QOS_EXACTLY_ONCE:  int = 2   # guaranteed once   (critical control msgs)
+
+# Default QoS per topic
+TOPIC_QOS: dict[str, int] = {
+    TOPIC_REQUIREMENTS:  QOS_AT_LEAST_ONCE,
+    TOPIC_JOIN:          QOS_AT_LEAST_ONCE,
+    TOPIC_LEAVE:         QOS_AT_LEAST_ONCE,
+    TOPIC_GLOBAL_PARAMS: QOS_AT_LEAST_ONCE,
+    TOPIC_LOCAL_UPDATE:  QOS_AT_LEAST_ONCE,
+}
+
+# ---------------------------------------------------------------------------
+# Federated Learning – global settings
+# ---------------------------------------------------------------------------
+TOTAL_CLIENTS:          int   = int(os.getenv("TOTAL_CLIENTS",          "3"))
+MIN_CLIENTS_FOR_ROUND:  int   = int(os.getenv("MIN_CLIENTS_FOR_ROUND",  "2"))
+AGGREGATION_TIMEOUT_S:  float = float(os.getenv("AGGREGATION_TIMEOUT_S", "900"))
+NUM_CLASSES:            int   = int(os.getenv("NUM_CLASSES",             "10"))
+DATASET:                str   = os.getenv("DATASET", "MNIST")
+
+# ---------------------------------------------------------------------------
+# Federated Learning – client-side training
+# ---------------------------------------------------------------------------
+LOCAL_EPOCHS:      int = int(os.getenv("LOCAL_EPOCHS",      "3"))
+BATCH_SIZE:        int = int(os.getenv("BATCH_SIZE",         "32"))
+LEARNING_RATE:     float = float(os.getenv("LEARNING_RATE", "0.01"))
+MOMENTUM:          float = float(os.getenv("MOMENTUM",       "0.9"))
+TORCH_NUM_THREADS: int   = int(os.getenv("TORCH_NUM_THREADS", "1"))
+
+# ---------------------------------------------------------------------------
+# Data partitioning
+# ---------------------------------------------------------------------------
+DATA_PARTITION_ID: int  = int(os.getenv("DATA_PARTITION_ID", "0"))
+# Seed for the global shuffle that creates reproducible non-overlapping splits
+PARTITION_SEED:    int  = int(os.getenv("PARTITION_SEED",    "42"))
