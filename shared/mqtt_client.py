@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import signal
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -236,16 +237,19 @@ class BaseMQTTClient(ABC):
         Publishes a clean departure to TOPIC_LEAVE BEFORE the MQTT session ends,
         so the broker suppresses the LWT message.
         """
-        leave_payload = json.dumps({
+        leave_payload = {
             "client_id": self.client_id,
             "reason":    "graceful_disconnect",
             "timestamp": time.time(),
-        })
-        self.publish(config.TOPIC_LEAVE, leave_payload, qos=config.QOS_AT_LEAST_ONCE)
-        time.sleep(0.2)   # allow the publish to flush
-
-        self._mqtt.loop_stop()
+        }
+        publish_info = self.publish(
+            config.TOPIC_LEAVE, leave_payload, qos=config.QOS_AT_LEAST_ONCE
+        )
+        publish_info.wait_for_publish(timeout=2.0)
+        if not publish_info.is_published():
+            logger.warning("[LEAVE] Departure publish did not complete before disconnect")
         self._mqtt.disconnect()
+        self._mqtt.loop_stop()
         logger.info("[DISCONNECT] %s disconnected gracefully.", self.client_id)
 
     def wait_for_connection(self, timeout: float = 30.0) -> bool:
@@ -257,17 +261,24 @@ class BaseMQTTClient(ABC):
 
     def run_forever(self) -> None:
         """Connect and block until KeyboardInterrupt / SIGTERM."""
-        self.connect()
-        if not self.wait_for_connection():
-            raise RuntimeError(
-                f"Could not connect to {self.broker_host}:{self.broker_port}"
-            )
+        previous_sigterm_handler = signal.signal(signal.SIGTERM, self._handle_sigterm)
         try:
+            self.connect()
+            if not self.wait_for_connection():
+                raise RuntimeError(
+                    f"Could not connect to {self.broker_host}:{self.broker_port}"
+                )
             self.main_loop()
         except KeyboardInterrupt:
             logger.info("Shutting down %s ...", self.client_id)
         finally:
-            self.disconnect()
+            if self._connected:
+                self.disconnect()
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
+
+    @staticmethod
+    def _handle_sigterm(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
 
     # ------------------------------------------------------------------
     # Abstract interface – subclasses implement these

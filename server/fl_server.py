@@ -10,17 +10,21 @@ Import path resolution (PYTHONPATH=/shared:/app)
 
 from __future__ import annotations
 
+import copy
 import io
 import logging
 import os
 import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import paho.mqtt.client as mqtt
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
 
 import config
 from mqtt_client import BaseMQTTClient
@@ -32,17 +36,17 @@ logger = logging.getLogger(__name__)
 # Mirror of the client-side model (must stay in sync with fl_client.py)
 # ---------------------------------------------------------------------------
 class SimpleCNN(nn.Module):
-    def __init__(self, num_classes: int = 10) -> None:
+    def __init__(self, num_classes: int = 43) -> None:
         super().__init__()
         self.features = nn.Sequential(
-            nn.Conv2d(1, 32, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(),
             nn.MaxPool2d(2),
             nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(),
             nn.MaxPool2d(2),
         )
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Linear(64 * 7 * 7, 256), nn.ReLU(),
+            nn.Linear(64 * 8 * 8, 256), nn.ReLU(),
             nn.Dropout(0.3),
             nn.Linear(256, num_classes),
         )
@@ -74,7 +78,7 @@ class FLServer(BaseMQTTClient):
         super().__init__(**kwargs)
 
         self.min_clients      = config.MIN_CLIENTS_FOR_ROUND
-        self.agg_timeout      = config.AGGREGATION_TIMEOUT_S
+        self.agg_timeout      = config.ROUND_TIMEOUT_SEC
         self.fl_round         = 0
 
         # Active cluster:  client_id -> join metadata dict
@@ -90,6 +94,10 @@ class FLServer(BaseMQTTClient):
 
         self.device       = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.global_model = SimpleCNN(config.NUM_CLASSES).to(self.device)
+        self._test_loader: DataLoader | None = None
+        self._evaluation_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="rsu-evaluation"
+        )
         logger.info("[SERVER] FLServer initialised on %s", self.device)
 
     # ------------------------------------------------------------------
@@ -127,12 +135,29 @@ class FLServer(BaseMQTTClient):
     # ------------------------------------------------------------------
     def _handle_join(self, payload: Any) -> None:
         if not isinstance(payload, dict):
+            logger.warning("[JOIN] Rejected malformed registration payload")
             return
         cid = payload.get("client_id")
         if not cid:
+            logger.warning("[JOIN] Rejected registration without client_id")
+            return
+        samples_count = payload.get("samples_count")
+        if (
+            not isinstance(samples_count, int)
+            or isinstance(samples_count, bool)
+            or samples_count < config.MIN_LOCAL_SAMPLES
+        ):
+            logger.warning(
+                "[JOIN] Rejected vehicle=%s samples_count=%s min_local_samples=%d",
+                cid, samples_count, config.MIN_LOCAL_SAMPLES,
+            )
             return
         self.active_clients[cid] = payload
-        logger.info("[JOIN] '%s' joined  (cluster size=%d)", cid, len(self.active_clients))
+        logger.info(
+            "[JOIN] vehicle=%s samples=%d status=%s active_vehicles=%s",
+            cid, samples_count, payload.get("status", "unknown"),
+            sorted(self.active_clients),
+        )
 
         if (
             self._active_round_id is None
@@ -144,12 +169,36 @@ class FLServer(BaseMQTTClient):
         if not isinstance(payload, dict):
             return
         cid = payload.get("client_id")
-        if cid and cid in self.active_clients:
-            del self.active_clients[cid]
+        if cid:
+            was_active = cid in self.active_clients
+            was_in_round = cid in self._round_clients
+            if not was_active and not was_in_round:
+                logger.debug("[LEAVE] Ignoring departure from inactive vehicle=%s", cid)
+                return
+            self.active_clients.pop(cid, None)
+            if was_in_round:
+                self._round_clients.discard(cid)
+                self._update_weights.pop(cid, None)
+                self._update_meta.pop(cid, None)
+            reason = payload.get("reason", "unspecified")
+            event = "LWT" if reason == "unexpected_disconnect" else "LEAVE"
             logger.info(
-                "[LEAVE] '%s' departed (reason=%s, cluster size=%d)",
-                cid, payload.get("reason"), len(self.active_clients),
+                "[%s] vehicle=%s reason=%s active_vehicles=%s round=%d in_round=%s",
+                event, cid, reason, sorted(self.active_clients), self.fl_round,
+                was_in_round,
             )
+            if was_in_round and self._active_round_id is not None:
+                if len(self._round_clients) < self.min_clients:
+                    logger.warning(
+                        "[ROUND %d] Cancelled after departure: remaining_round_vehicles=%s "
+                        "required=%d",
+                        self.fl_round, sorted(self._round_clients), self.min_clients,
+                    )
+                    self._clear_round()
+                    if len(self.active_clients) >= self.min_clients:
+                        self._start_round()
+                else:
+                    self._aggregate_if_complete()
 
     def _handle_update(self, topic: str, payload: Any) -> None:
         suffix = topic[len(config.TOPIC_LOCAL_UPDATE) + 1:]
@@ -175,7 +224,13 @@ class FLServer(BaseMQTTClient):
             if payload.get("round_id") != round_id:
                 logger.warning("[UPDATE] Round ID does not match update topic '%s'", topic)
                 return
-            if not isinstance(payload.get("num_samples"), int) or payload["num_samples"] <= 0:
+            num_samples = payload.get("num_samples")
+            expected_samples = self.active_clients[client_id]["samples_count"]
+            if (
+                not isinstance(num_samples, int)
+                or isinstance(num_samples, bool)
+                or num_samples != expected_samples
+            ):
                 logger.warning("[UPDATE] Invalid sample count from client '%s'", client_id)
                 return
             self._update_meta[client_id] = payload
@@ -192,20 +247,19 @@ class FLServer(BaseMQTTClient):
                 meta.get("accuracy", 0.0),
                 meta["num_samples"],
             )
-            received = (
-                self._round_clients
-                & self._update_weights.keys()
-                & self._update_meta.keys()
-            )
-            if received == self._round_clients:
-                self._aggregate(set(self._round_clients))
+            self._aggregate_if_complete()
 
     # ------------------------------------------------------------------
     # Round management
     # ------------------------------------------------------------------
     def _broadcast_requirements(self) -> None:
         req = {
+            "task_id":       config.TASK_ID,
+            "input_shape":   config.INPUT_SHAPE,
             "num_classes":   config.NUM_CLASSES,
+            "min_local_samples": config.MIN_LOCAL_SAMPLES,
+            "local_epochs":  config.LOCAL_EPOCHS,
+            "round_timeout_sec": config.ROUND_TIMEOUT_SEC,
             "total_clients": config.TOTAL_CLIENTS,
             "model":         "SimpleCNN",
             "partition_seed": config.PARTITION_SEED,
@@ -213,7 +267,7 @@ class FLServer(BaseMQTTClient):
         }
         # retain=True so late-joining clients receive the spec immediately
         self.publish(config.TOPIC_REQUIREMENTS, req, qos=config.QOS_AT_LEAST_ONCE, retain=True)
-        logger.info("[REQ] Broadcast training requirements (retained)")
+        logger.info("[REQ] Published retained requirements: %s", req)
 
     def _start_round(self) -> None:
         if self._active_round_id is not None or len(self.active_clients) < self.min_clients:
@@ -227,7 +281,7 @@ class FLServer(BaseMQTTClient):
         self._update_meta    = {}
         self._round_start_ts = time.time()
         logger.info(
-            "[ROUND %d] Starting id=%s with clients: %s",
+            "[ROUND %d] Starting id=%s active_vehicles=%s",
             self.fl_round, round_id, sorted(self._round_clients),
         )
 
@@ -249,9 +303,6 @@ class FLServer(BaseMQTTClient):
     def _aggregate(self, client_ids: set[str]) -> None:
         round_number = self.fl_round
         round_start_ts = self._round_start_ts
-        self._active_round_id = None
-        self._round_clients = set()
-        self._round_start_ts = None
 
         n_updates = len(client_ids)
         logger.info("[AGG] Aggregating %d client updates (FedAvg) ...", n_updates)
@@ -276,16 +327,80 @@ class FLServer(BaseMQTTClient):
 
         self.global_model.load_state_dict(aggregated_state)
         elapsed = time.time() - (round_start_ts or time.time())
+        self._clear_round()
         logger.info(
-            "[ROUND %d] Aggregation complete with %d/%d clients in %.1fs "
-            "(total_samples=%d)",
-            round_number, n_updates, len(self._update_weights), elapsed, total_samples,
+            "[ROUND %d] Complete vehicles=%d duration_sec=%.2f total_samples=%d "
+            "global_accuracy=pending active_vehicles=%s",
+            round_number, n_updates, elapsed, total_samples,
+            sorted(self.active_clients),
+        )
+        evaluation_model = copy.deepcopy(self.global_model)
+        future = self._evaluation_executor.submit(
+            self._evaluate_global_model, evaluation_model
+        )
+        future.add_done_callback(
+            lambda result: self._log_evaluation_result(result, round_number)
         )
 
         if len(self.active_clients) >= self.min_clients:
             self._start_round()
         else:
             logger.info("[SERVER] Cluster below threshold – waiting for more clients.")
+
+    def _aggregate_if_complete(self) -> None:
+        if self._active_round_id is None:
+            return
+        received = (
+            self._round_clients
+            & self._update_weights.keys()
+            & self._update_meta.keys()
+        )
+        if len(received) == len(self._round_clients) and len(received) >= self.min_clients:
+            self._aggregate(set(received))
+
+    def _clear_round(self) -> None:
+        self._active_round_id = None
+        self._round_clients = set()
+        self._update_weights = {}
+        self._update_meta = {}
+        self._round_start_ts = None
+
+    def _evaluate_global_model(self, model: nn.Module) -> float:
+        if self._test_loader is None:
+            transform = transforms.Compose([
+                transforms.Resize((32, 32)),
+                transforms.ToTensor(),
+                transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+            ])
+            test_dataset = datasets.GTSRB(
+                root="./data", split="test", download=False, transform=transform,
+            )
+            self._test_loader = DataLoader(
+                test_dataset, batch_size=config.BATCH_SIZE, shuffle=False,
+                num_workers=0,
+            )
+
+        model.eval()
+        correct = 0
+        total = 0
+        with torch.no_grad():
+            for images, labels in self._test_loader:
+                outputs = model(images.to(self.device))
+                correct += (outputs.argmax(1).cpu() == labels).sum().item()
+                total += labels.size(0)
+        return correct / total
+
+    @staticmethod
+    def _log_evaluation_result(future: Future[float], round_number: int) -> None:
+        error = future.exception()
+        if error is not None:
+            logger.error(
+                "[ROUND %d] Global accuracy evaluation failed: %s",
+                round_number, error,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+            return
+        logger.info("[ROUND %d] global_accuracy=%.4f", round_number, future.result())
 
     # ------------------------------------------------------------------
     # Main loop  (also enforces aggregation timeout)
@@ -318,9 +433,7 @@ class FLServer(BaseMQTTClient):
                             self.fl_round, len(received), len(self._round_clients),
                             self.min_clients,
                         )
-                        self._active_round_id = None
-                        self._round_clients = set()
-                        self._round_start_ts = None
+                        self._clear_round()
                         if len(self.active_clients) >= self.min_clients:
                             self._start_round()
 

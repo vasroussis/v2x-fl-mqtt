@@ -54,19 +54,19 @@ logger = logging.getLogger(__name__)
 # Model definition (keep in sync with server/fl_server.py)
 # ---------------------------------------------------------------------------
 class SimpleCNN(nn.Module):
-    """Lightweight CNN for MNIST classification.  Swap for any nn.Module."""
+    """Lightweight CNN for traffic sign classification."""
 
-    def __init__(self, num_classes: int = 10) -> None:
+    def __init__(self, num_classes: int = 43) -> None:
         super().__init__()
         self.features = nn.Sequential(
-            nn.Conv2d(1, 32, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(),
             nn.MaxPool2d(2),
             nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(),
             nn.MaxPool2d(2),
         )
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Linear(64 * 7 * 7, 256), nn.ReLU(),
+            nn.Linear(64 * 8 * 8, 256), nn.ReLU(),
             nn.Dropout(0.3),
             nn.Linear(256, num_classes),
         )
@@ -160,6 +160,7 @@ class FLClient(BaseMQTTClient):
         self.dataloader: DataLoader | None = None
         self._requirements: dict = {}
         self._dataset_ready = False
+        self.samples_count = 0
         self._training_rounds: set[str] = set()
         self._training_round_order: deque[str] = deque(maxlen=64)
         self._training_rounds_lock = threading.Lock()
@@ -195,11 +196,16 @@ class FLClient(BaseMQTTClient):
             "client_id":    self.client_id,
             "partition_id": self.partition_id,
             "total_clients": self.total_clients,
+            "samples_count": self.samples_count,
+            "status":       "active",
             "device":       str(self.device),
             "timestamp":    time.time(),
         }
         self.publish(config.TOPIC_JOIN, join_payload, qos=config.QOS_AT_LEAST_ONCE)
-        logger.info("[JOIN] Published registration on '%s'", config.TOPIC_JOIN)
+        logger.info(
+            "[JOIN] vehicle=%s samples=%d status=active topic=%s",
+            self.client_id, self.samples_count, config.TOPIC_JOIN,
+        )
 
     # ------------------------------------------------------------------
     # Message dispatcher
@@ -248,6 +254,7 @@ class FLClient(BaseMQTTClient):
     def _handle_requirements(self, payload: dict) -> None:
         logger.info("[REQ] Received training requirements: %s", payload)
         self._requirements = payload
+        self.local_epochs = int(payload.get("local_epochs", self.local_epochs))
         if not self._dataset_ready:
             self._init_dataset()
             self._init_model()
@@ -278,11 +285,12 @@ class FLClient(BaseMQTTClient):
         total_clients = self._requirements.get("total_clients", self.total_clients)
 
         transform = transforms.Compose([
+            transforms.Resize((32, 32)),
             transforms.ToTensor(),
-            transforms.Normalize((0.1307,), (0.3081,)),
+            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
         ])
-        full_dataset = datasets.MNIST(
-            root="./data", train=True, download=True, transform=transform,
+        full_dataset = datasets.GTSRB(
+            root="./data", split="train", download=False, transform=transform,
         )
 
         indices = build_partition_indices(
@@ -299,10 +307,11 @@ class FLClient(BaseMQTTClient):
             num_workers=0,
             pin_memory=(self.device.type == "cuda"),
         )
+        self.samples_count = len(indices)
         logger.info(
-            "[DATASET] Partition %d/%d assigned %d samples "
+            "[DATASET] vehicle=%s partition=%d/%d samples=%d "
             "(seed=%d, total=%d)",
-            self.partition_id, total_clients, len(indices),
+            self.client_id, self.partition_id, total_clients, len(indices),
             self.partition_seed, len(full_dataset),
         )
 
@@ -364,7 +373,7 @@ class FLClient(BaseMQTTClient):
 
         return {
             "weights":     buffer.getvalue(),
-            "num_samples": total // self.local_epochs,  # samples per epoch
+            "num_samples":  self.samples_count,
             "loss":        final_loss,
             "accuracy":    final_acc,
         }

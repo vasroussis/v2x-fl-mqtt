@@ -1,6 +1,6 @@
-from torchvision.datasets import MNIST
+from torchvision.datasets import GTSRB
 
 
 if __name__ == "__main__":
-    MNIST(root="/data", train=True, download=True)
-    MNIST(root="/data", train=False, download=True)
+    GTSRB(root="/data", split="train", download=True)
+    GTSRB(root="/data", split="test", download=True)

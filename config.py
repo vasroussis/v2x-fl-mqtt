@@ -25,11 +25,11 @@ MQTT_KEEPALIVE: int = int(os.getenv("MQTT_KEEPALIVE", "60"))
 # ---------------------------------------------------------------------------
 # MQTT Topic Hierarchy  (edit here → propagates to all nodes automatically)
 # ---------------------------------------------------------------------------
-TOPIC_REQUIREMENTS:  str = os.getenv("TOPIC_REQUIREMENTS",  "fl/system/requirements")
-TOPIC_JOIN:          str = os.getenv("TOPIC_JOIN",          "fl/clients/join")
-TOPIC_LEAVE:         str = os.getenv("TOPIC_LEAVE",         "fl/clients/leave")
-TOPIC_GLOBAL_PARAMS: str = os.getenv("TOPIC_GLOBAL_PARAMS", "fl/model/global_parameters")
-TOPIC_LOCAL_UPDATE:  str = os.getenv("TOPIC_LOCAL_UPDATE",  "fl/clients/updates")
+TOPIC_REQUIREMENTS:  str = os.getenv("TOPIC_REQUIREMENTS",  "fl/requirements")
+TOPIC_JOIN:          str = os.getenv("TOPIC_JOIN",          "fl/join")
+TOPIC_LEAVE:         str = os.getenv("TOPIC_LEAVE",         "fl/leave")
+TOPIC_GLOBAL_PARAMS: str = os.getenv("TOPIC_GLOBAL_PARAMS", "fl/global-weights")
+TOPIC_LOCAL_UPDATE:  str = os.getenv("TOPIC_LOCAL_UPDATE",  "fl/updates")
 
 # ---------------------------------------------------------------------------
 # QoS levels
@@ -52,9 +52,14 @@ TOPIC_QOS: dict[str, int] = {
 # ---------------------------------------------------------------------------
 TOTAL_CLIENTS:          int   = int(os.getenv("TOTAL_CLIENTS",          "3"))
 MIN_CLIENTS_FOR_ROUND:  int   = int(os.getenv("MIN_CLIENTS_FOR_ROUND",  "2"))
-AGGREGATION_TIMEOUT_S:  float = float(os.getenv("AGGREGATION_TIMEOUT_S", "900"))
-NUM_CLASSES:            int   = int(os.getenv("NUM_CLASSES",             "10"))
-DATASET:                str   = os.getenv("DATASET", "MNIST")
+MIN_LOCAL_SAMPLES:      int   = int(os.getenv("MIN_LOCAL_SAMPLES",       "100"))
+ROUND_TIMEOUT_SEC:      float = float(os.getenv(
+    "ROUND_TIMEOUT_SEC", os.getenv("AGGREGATION_TIMEOUT_S", "900")
+))
+TASK_ID:                str   = os.getenv("TASK_ID", "traffic_sign_recognition_v1")
+INPUT_SHAPE:            list[int] = [3, 32, 32]
+NUM_CLASSES:            int   = int(os.getenv("NUM_CLASSES",             "43"))
+DATASET:                str   = os.getenv("DATASET", "GTSRB")
 
 # ---------------------------------------------------------------------------
 # Federated Learning – client-side training
