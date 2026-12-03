@@ -42,7 +42,6 @@ services:
   # ── EMQX Broker ────────────────────────────────────────────────────────────
   emqx-broker:
     image: emqx/emqx:5.7.0
-    container_name: emqx_broker
     restart: unless-stopped
     ports:
       - "1883:1883"    # MQTT plaintext
