@@ -27,7 +27,8 @@ and Testament (LWT) messages; it does not aggregate models.
 
 Compose starts the broker, RSU, three vehicles, and a one-shot GTSRB
 initializer. The initializer downloads the train and test splits once into the
-shared host `./data` directory. Vehicles mount that directory read-only and use
+shared host `./data` directory, including the test labels archive when those
+labels are missing. Vehicles mount that directory read-only and use
 deterministic, non-overlapping shards of the training split.
 
 ## System Characteristics
