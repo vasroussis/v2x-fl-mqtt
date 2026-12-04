@@ -136,7 +136,9 @@ The training split is deterministically shuffled and divided into
 `TOTAL_CLIENTS` disjoint shards using `PARTITION_SEED`. Each vehicle reports its
 `samples_count` when joining. The RSU rejects registrations below
 `MIN_LOCAL_SAMPLES`. Images and labels remain in the shared data directory;
-only model weights and training metadata are sent over MQTT.
+only model weights and training metadata are sent over MQTT. Training applies
+random affine and color augmentation plus SGD weight decay to improve
+generalization; evaluation uses the unaugmented test images.
 
 ## MQTT Topics and Payloads
 
@@ -187,6 +189,7 @@ environment variables in `.env`.
 | `BATCH_SIZE` | `32` | Training and evaluation batch size |
 | `LEARNING_RATE` | `0.01` | SGD learning rate |
 | `MOMENTUM` | `0.9` | SGD momentum |
+| `WEIGHT_DECAY` | `0.0001` | SGD L2 regularization |
 | `PARTITION_SEED` | `42` | Reproducible dataset partition seed |
 
 Logs include timestamps, vehicle join/leave/LWT events, active vehicle IDs,

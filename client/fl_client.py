@@ -153,6 +153,7 @@ class FLClient(BaseMQTTClient):
         self.batch_size    = config.BATCH_SIZE
         self.lr            = config.LEARNING_RATE
         self.momentum      = config.MOMENTUM
+        self.weight_decay  = config.WEIGHT_DECAY
         self.partition_seed = config.PARTITION_SEED
         self.device        = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -286,6 +287,12 @@ class FLClient(BaseMQTTClient):
 
         transform = transforms.Compose([
             transforms.Resize((32, 32)),
+            transforms.RandomAffine(
+                degrees=10, translate=(0.05, 0.05), scale=(0.9, 1.1),
+            ),
+            transforms.ColorJitter(
+                brightness=0.2, contrast=0.2, saturation=0.2,
+            ),
             transforms.ToTensor(),
             transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
         ])
@@ -336,6 +343,7 @@ class FLClient(BaseMQTTClient):
             self.model.parameters(),
             lr=self.lr,
             momentum=self.momentum,
+            weight_decay=self.weight_decay,
         )
 
         total_loss, correct, total = 0.0, 0, 0

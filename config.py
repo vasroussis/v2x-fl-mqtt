@@ -68,6 +68,7 @@ LOCAL_EPOCHS:      int = int(os.getenv("LOCAL_EPOCHS",      "3"))
 BATCH_SIZE:        int = int(os.getenv("BATCH_SIZE",         "32"))
 LEARNING_RATE:     float = float(os.getenv("LEARNING_RATE", "0.01"))
 MOMENTUM:          float = float(os.getenv("MOMENTUM",       "0.9"))
+WEIGHT_DECAY:      float = float(os.getenv("WEIGHT_DECAY",   "0.0001"))
 TORCH_NUM_THREADS: int   = int(os.getenv("TORCH_NUM_THREADS", "1"))
 
 # ---------------------------------------------------------------------------
