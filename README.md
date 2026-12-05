@@ -27,21 +27,32 @@ of privacy: all containers can access the shared host dataset directory.
 
 ## Architecture
 
-```text
-                      Docker Compose network
-                  ┌──────────────────────────┐
-                  │                          │
-                  │ requirements / weights  │
-            ┌─────▼────────┐           ┌─────┴──────┐
-            │ emqx-broker  │◄─────────►│ rsu-server │
-            │ MQTT gateway│ joins /    │ weighted   │
-            └─────▲────────┘ updates    │ FedAvg     │
-                  │                     └────────────┘
-          ┌───────┼────────┐
-      ┌───┴────┐ ┌┴────────┐ ┌┴────────┐
-      │vehicle-1│ │vehicle-2│ │vehicle-3│
-      │ shard 0 │ │ shard 1 │ │ shard 2 │
-      └─────────┘ └─────────┘ └─────────┘
+```mermaid
+flowchart LR
+    Data["Shared GTSRB data<br/>training split + test split"]
+
+    subgraph Vehicles["Vehicle clients"]
+        V1["vehicle-1<br/>shard 0"]
+        V2["vehicle-2<br/>shard 1"]
+        V3["vehicle-3<br/>shard 2"]
+    end
+
+    Broker["EMQX broker<br/>MQTT transport"]
+    RSU["RSU server<br/>round coordination · FedAvg · evaluation"]
+
+    Data -->|"local training shard"| V1
+    Data -->|"local training shard"| V2
+    Data -->|"local training shard"| V3
+    Data -->|"test split"| RSU
+
+    V1 -->|"join · local update"| Broker
+    V2 -->|"join · local update"| Broker
+    V3 -->|"join · local update"| Broker
+    Broker -->|"routes client messages"| RSU
+    RSU -->|"requirements · global weights"| Broker
+    Broker -->|"routes global messages"| V1
+    Broker -->|"routes global messages"| V2
+    Broker -->|"routes global messages"| V3
 ```
 
 Compose starts the broker, RSU, three vehicles, and a one-shot GTSRB
@@ -245,12 +256,18 @@ If `round_timeout_sec` elapses, the RSU aggregates complete updates if the
 minimum number of vehicles has responded; otherwise it discards the round and
 waits for sufficient participation.
 
-For a cohort of clients \(C_t\), the RSU uses the number of local training
-examples \(n_i\) to weight each submitted model:
+Let Cₜ be the clients selected for round t, and let nᵢ be the number of local
+training examples held by client i. The RSU weights each submitted model by
+its client's sample count:
 
-```text
-w(t+1) = sum(i in C_t) [ n_i / sum(j in C_t) n_j ] * w(i, t+1)
-```
+<p align="center">
+  <strong>
+    w<sub>global</sub><sup>(t+1)</sup>
+    = ∑<sub>i ∈ Cₜ</sub>
+    ( n<sub>i</sub> / ∑<sub>j ∈ Cₜ</sub> n<sub>j</sub> )
+    · w<sub>i</sub><sup>(t+1)</sup>
+  </strong>
+</p>
 
 Evaluation runs on a background worker. To prevent a slow evaluator from
 building an unbounded queue of model snapshots, the RSU skips a due evaluation
