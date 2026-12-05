@@ -31,14 +31,16 @@ import random
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
+from PIL import Image
 import paho.mqtt.client as mqtt
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Dataset
 from torchvision import datasets, transforms
 
 import config
@@ -73,6 +75,29 @@ class SimpleCNN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.classifier(self.features(x))
+
+
+class CachedGTSRBDataset(Dataset[tuple[torch.Tensor, int]]):
+    def __init__(
+        self,
+        source: Dataset,
+        indices: list[int],
+        transform: Callable[[Image.Image], torch.Tensor],
+    ) -> None:
+        resize = transforms.Resize((32, 32))
+        self.transform = transform
+        self.samples: list[tuple[Image.Image, int]] = []
+
+        for index in indices:
+            image, label = source[index]
+            self.samples.append((resize(image), int(label)))
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
+        image, label = self.samples[index]
+        return self.transform(image), label
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +311,6 @@ class FLClient(BaseMQTTClient):
         total_clients = self._requirements.get("total_clients", self.total_clients)
 
         transform = transforms.Compose([
-            transforms.Resize((32, 32)),
             transforms.RandomAffine(
                 degrees=10, translate=(0.05, 0.05), scale=(0.9, 1.1),
             ),
@@ -297,7 +321,7 @@ class FLClient(BaseMQTTClient):
             transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
         ])
         full_dataset = datasets.GTSRB(
-            root="./data", split="train", download=False, transform=transform,
+            root="./data", split="train", download=False,
         )
 
         indices = build_partition_indices(
@@ -307,8 +331,13 @@ class FLClient(BaseMQTTClient):
             seed=self.partition_seed,
         )
 
+        logger.info(
+            "[DATASET] Caching %d resized training images in RAM ...",
+            len(indices),
+        )
+        cached_dataset = CachedGTSRBDataset(full_dataset, indices, transform)
         self.dataloader = DataLoader(
-            Subset(full_dataset, indices),
+            cached_dataset,
             batch_size=self.batch_size,
             shuffle=True,
             num_workers=0,

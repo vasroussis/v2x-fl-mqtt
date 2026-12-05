@@ -3,6 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "server"))
 sys.path.insert(0, str(ROOT / "shared"))
@@ -26,6 +29,29 @@ def make_server() -> FLServer:
 
 
 class FLServerChurnTests(unittest.TestCase):
+    def test_global_evaluation_returns_loss_and_accuracy(self) -> None:
+        server = make_server()
+        server.device = torch.device("cpu")
+        labels = torch.tensor([0, 1])
+        server._test_loader = DataLoader(
+            TensorDataset(torch.zeros(2, 3, 32, 32), labels),
+            batch_size=2,
+        )
+
+        class FixedModel(torch.nn.Module):
+            def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+                return torch.tensor(
+                    [[2.0, 0.0]], device=inputs.device
+                ).expand(inputs.shape[0], -1)
+
+        global_loss, global_accuracy = server._evaluate_global_model(FixedModel())
+        expected_loss = torch.nn.functional.cross_entropy(
+            torch.tensor([[2.0, 0.0], [2.0, 0.0]]), labels
+        ).item()
+
+        self.assertAlmostEqual(global_loss, expected_loss)
+        self.assertEqual(global_accuracy, 0.5)
+
     def test_join_rejects_insufficient_samples(self) -> None:
         server = make_server()
         server.min_clients = 10

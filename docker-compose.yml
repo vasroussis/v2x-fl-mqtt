@@ -78,6 +78,8 @@ services:
     command: ["python", "fl_server.py"]
     environment:
       CLIENT_ID: "rsu_server"
+      OMP_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${TORCH_NUM_THREADS:-1}
     depends_on:
       emqx-broker:
         condition: service_healthy
@@ -104,7 +106,6 @@ services:
     image: fl-mqtt-edge:latest
     container_name: vehicle-1
     command: ["python", "fl_client.py"]
-    cpus: ${CLIENT_CPU_LIMIT:-0.5}
     depends_on:
       emqx-broker:
         condition: service_healthy
@@ -123,7 +124,6 @@ services:
     image: fl-mqtt-edge:latest
     container_name: vehicle-2
     command: ["python", "fl_client.py"]
-    cpus: ${CLIENT_CPU_LIMIT:-0.5}
     depends_on:
       emqx-broker:
         condition: service_healthy
@@ -142,7 +142,6 @@ services:
     image: fl-mqtt-edge:latest
     container_name: vehicle-3
     command: ["python", "fl_client.py"]
-    cpus: ${CLIENT_CPU_LIMIT:-0.5}
     depends_on:
       emqx-broker:
         condition: service_healthy

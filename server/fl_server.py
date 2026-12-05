@@ -29,6 +29,9 @@ from torchvision import datasets, transforms
 import config
 from mqtt_client import BaseMQTTClient
 
+torch.set_num_threads(config.TORCH_NUM_THREADS)
+torch.set_num_interop_threads(1)
+
 logger = logging.getLogger(__name__)
 
 
@@ -330,7 +333,7 @@ class FLServer(BaseMQTTClient):
         self._clear_round()
         logger.info(
             "[ROUND %d] Complete vehicles=%d duration_sec=%.2f total_samples=%d "
-            "global_accuracy=pending active_vehicles=%s",
+            "global_loss=pending global_accuracy=pending active_vehicles=%s",
             round_number, n_updates, elapsed, total_samples,
             sorted(self.active_clients),
         )
@@ -365,7 +368,7 @@ class FLServer(BaseMQTTClient):
         self._update_meta = {}
         self._round_start_ts = None
 
-    def _evaluate_global_model(self, model: nn.Module) -> float:
+    def _evaluate_global_model(self, model: nn.Module) -> tuple[float, float]:
         if self._test_loader is None:
             transform = transforms.Compose([
                 transforms.Resize((32, 32)),
@@ -381,17 +384,23 @@ class FLServer(BaseMQTTClient):
             )
 
         model.eval()
+        criterion = nn.CrossEntropyLoss()
+        total_loss = 0.0
         correct = 0
         total = 0
         with torch.no_grad():
             for images, labels in self._test_loader:
                 outputs = model(images.to(self.device))
+                labels_on_device = labels.to(self.device)
+                total_loss += criterion(outputs, labels_on_device).item() * labels.size(0)
                 correct += (outputs.argmax(1).cpu() == labels).sum().item()
                 total += labels.size(0)
-        return correct / total
+        return total_loss / total, correct / total
 
     @staticmethod
-    def _log_evaluation_result(future: Future[float], round_number: int) -> None:
+    def _log_evaluation_result(
+        future: Future[tuple[float, float]], round_number: int
+    ) -> None:
         error = future.exception()
         if error is not None:
             logger.error(
@@ -400,7 +409,11 @@ class FLServer(BaseMQTTClient):
                 exc_info=(type(error), error, error.__traceback__),
             )
             return
-        logger.info("[ROUND %d] global_accuracy=%.4f", round_number, future.result())
+        global_loss, global_accuracy = future.result()
+        logger.info(
+            "[ROUND %d] global_loss=%.4f global_accuracy=%.4f",
+            round_number, global_loss, global_accuracy,
+        )
 
     # ------------------------------------------------------------------
     # Main loop  (also enforces aggregation timeout)

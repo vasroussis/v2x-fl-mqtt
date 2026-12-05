@@ -28,8 +28,8 @@ and Testament (LWT) messages; it does not aggregate models.
 Compose starts the broker, RSU, three vehicles, and a one-shot GTSRB
 initializer. The initializer downloads the train and test splits once into the
 shared host `./data` directory. It fetches missing test labels and repairs an
-incomplete test-image extraction. Vehicles mount that directory read-only and
-use deterministic, non-overlapping shards of the training split.
+incomplete train or test image extraction. Vehicles mount that directory
+read-only and use deterministic, non-overlapping shards of the training split.
 
 ## System Characteristics
 
@@ -99,6 +99,21 @@ docker compose ps
 docker compose logs -f rsu-server vehicle-1 vehicle-2 vehicle-3
 ```
 
+If GTSRB initialization reports an incomplete dataset, stop FL services, remove
+only the cached GTSRB directory, and initialize it again:
+
+```powershell
+docker compose stop rsu-server vehicle-1 vehicle-2 vehicle-3
+Remove-Item -LiteralPath .\data\gtsrb -Recurse -Force
+docker compose run --rm gtsrb-init
+docker compose up -d --force-recreate rsu-server vehicle-1 vehicle-2 vehicle-3
+```
+
+The initializer verifies all 43 training classes and 26,640 training images
+before the FL services start. Removing the dataset directory deletes its local
+archives and extracted images; initialization downloads them again as needed.
+Restarting the RSU also resets the in-memory global model.
+
 Open the EMQX dashboard at <http://localhost:18083>. Dashboard credentials are
 configured in `.env`.
 
@@ -138,7 +153,8 @@ The training split is deterministically shuffled and divided into
 `MIN_LOCAL_SAMPLES`. Images and labels remain in the shared data directory;
 only model weights and training metadata are sent over MQTT. Training applies
 random affine and color augmentation plus SGD weight decay to improve
-generalization; evaluation uses the unaugmented test images.
+generalization; evaluation uses the unaugmented test images. Each vehicle
+caches its resized shard in RAM at startup and applies augmentation on demand.
 
 ## MQTT Topics and Payloads
 
@@ -185,17 +201,17 @@ environment variables in `.env`.
 | `MIN_CLIENTS_FOR_ROUND` | `2` | Minimum participants required to start or aggregate |
 | `MIN_LOCAL_SAMPLES` | `100` | Minimum vehicle shard size accepted at join |
 | `ROUND_TIMEOUT_SEC` | `900` | Maximum wait for a round |
-| `LOCAL_EPOCHS` | `3` | Local training passes per round |
-| `BATCH_SIZE` | `32` | Training and evaluation batch size |
+| `LOCAL_EPOCHS` | `2` | Local training passes per round |
+| `BATCH_SIZE` | `64` | Training and evaluation batch size |
 | `LEARNING_RATE` | `0.01` | SGD learning rate |
 | `MOMENTUM` | `0.9` | SGD momentum |
 | `WEIGHT_DECAY` | `0.0001` | SGD L2 regularization |
 | `PARTITION_SEED` | `42` | Reproducible dataset partition seed |
 
 Logs include timestamps, vehicle join/leave/LWT events, active vehicle IDs,
-round numbers, completion duration, and global accuracy. The client CPU limit
-and PyTorch thread count can be tuned with `CLIENT_CPU_LIMIT` and
-`TORCH_NUM_THREADS`.
+round numbers, completion duration, global loss, and global accuracy. FL
+containers are not CPU-quota-limited by default; their PyTorch/OpenMP thread
+count is controlled by `TORCH_NUM_THREADS`.
 
 ## Local Prototype Security
 
