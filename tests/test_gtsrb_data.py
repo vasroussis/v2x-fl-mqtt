@@ -13,9 +13,17 @@ from torchvision import transforms
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "client"))
 sys.path.insert(0, str(ROOT / "shared"))
+sys.path.insert(0, str(ROOT))
 
 from fl_client import CachedGTSRBDataset
-from prepare_data import _archive_matches_extraction, _ensure_archive_extracted
+from prepare_data import (
+    GTSRB_CLASSES,
+    VALIDATION_ARCHIVES,
+    _archive_matches_extraction,
+    _ensure_archive_extracted,
+    _validation_cache_matches,
+    _write_validation_cache,
+)
 
 
 class CountingDataset(Dataset):
@@ -102,6 +110,30 @@ class GTSRBDataTests(unittest.TestCase):
                 gtsrb_root, "train.zip", "GTSRB/Training/",
                 extraction_dir, 2, expected_classes,
             ))
+
+    def test_validation_cache_is_reused_and_invalidated_by_archive_change(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            gtsrb_root = Path(temp_dir) / "gtsrb"
+            gtsrb_root.mkdir()
+
+            for archive_name in VALIDATION_ARCHIVES:
+                (gtsrb_root / archive_name).write_bytes(b"archive")
+            (gtsrb_root / "GT-final_test.csv").write_text(
+                "Filename;ClassId\n", encoding="utf-8"
+            )
+
+            training_dir = gtsrb_root / "GTSRB" / "Training"
+            for class_id in GTSRB_CLASSES:
+                (training_dir / class_id).mkdir(parents=True)
+            (gtsrb_root / "GTSRB" / "Final_Test" / "Images").mkdir(
+                parents=True
+            )
+
+            _write_validation_cache(gtsrb_root)
+            self.assertTrue(_validation_cache_matches(gtsrb_root))
+
+            (gtsrb_root / VALIDATION_ARCHIVES[0]).write_bytes(b"changed archive")
+            self.assertFalse(_validation_cache_matches(gtsrb_root))
 
 
 if __name__ == "__main__":

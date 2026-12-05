@@ -70,6 +70,13 @@ LEARNING_RATE:     float = float(os.getenv("LEARNING_RATE", "0.01"))
 MOMENTUM:          float = float(os.getenv("MOMENTUM",       "0.9"))
 WEIGHT_DECAY:      float = float(os.getenv("WEIGHT_DECAY",   "0.0001"))
 TORCH_NUM_THREADS: int   = int(os.getenv("TORCH_NUM_THREADS", "1"))
+EVAL_EVERY_N_ROUNDS: int = int(os.getenv("EVAL_EVERY_N_ROUNDS", "1"))
+EVAL_BATCH_SIZE: int    = int(os.getenv("EVAL_BATCH_SIZE", "256"))
+
+if EVAL_EVERY_N_ROUNDS < 1:
+    raise ValueError("EVAL_EVERY_N_ROUNDS must be at least 1")
+if EVAL_BATCH_SIZE < 1:
+    raise ValueError("EVAL_BATCH_SIZE must be at least 1")
 
 # ---------------------------------------------------------------------------
 # Data partitioning

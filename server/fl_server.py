@@ -23,7 +23,7 @@ from typing import Any
 import paho.mqtt.client as mqtt
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, TensorDataset
 from torchvision import datasets, transforms
 
 import config
@@ -97,10 +97,16 @@ class FLServer(BaseMQTTClient):
 
         self.device       = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.global_model = SimpleCNN(config.NUM_CLASSES).to(self.device)
-        self._test_loader: DataLoader | None = None
+        self._test_loader = self._load_test_loader()
         self._evaluation_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="rsu-evaluation"
         )
+        self._evaluation_lock = threading.Lock()
+        self._evaluation_future: Future[None] | None = None
+        self._evaluation_round: int | None = None
+        self._last_evaluated_round = 0
+        self._latest_aggregated_round = 0
+        self._shutting_down = False
         logger.info("[SERVER] FLServer initialised on %s", self.device)
 
     # ------------------------------------------------------------------
@@ -124,6 +130,8 @@ class FLServer(BaseMQTTClient):
     # ------------------------------------------------------------------
     def on_message(self, topic: str, payload: Any, msg: mqtt.MQTTMessage) -> None:
         with self._round_lock:
+            if self._shutting_down:
+                return
             if topic == config.TOPIC_JOIN:
                 self._handle_join(payload)
             elif topic == config.TOPIC_LEAVE:
@@ -331,18 +339,15 @@ class FLServer(BaseMQTTClient):
         self.global_model.load_state_dict(aggregated_state)
         elapsed = time.time() - (round_start_ts or time.time())
         self._clear_round()
+        self._latest_aggregated_round = round_number
+        evaluation_scheduled = self._schedule_global_evaluation(round_number)
         logger.info(
             "[ROUND %d] Complete vehicles=%d duration_sec=%.2f total_samples=%d "
-            "global_loss=pending global_accuracy=pending active_vehicles=%s",
+            "global_loss=%s global_accuracy=%s active_vehicles=%s",
             round_number, n_updates, elapsed, total_samples,
+            "pending" if evaluation_scheduled else "skipped",
+            "pending" if evaluation_scheduled else "skipped",
             sorted(self.active_clients),
-        )
-        evaluation_model = copy.deepcopy(self.global_model)
-        future = self._evaluation_executor.submit(
-            self._evaluate_global_model, evaluation_model
-        )
-        future.add_done_callback(
-            lambda result: self._log_evaluation_result(result, round_number)
         )
 
         if len(self.active_clients) >= self.min_clients:
@@ -368,27 +373,40 @@ class FLServer(BaseMQTTClient):
         self._update_meta = {}
         self._round_start_ts = None
 
-    def _evaluate_global_model(self, model: nn.Module) -> tuple[float, float]:
-        if self._test_loader is None:
-            transform = transforms.Compose([
-                transforms.Resize((32, 32)),
-                transforms.ToTensor(),
-                transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-            ])
-            test_dataset = datasets.GTSRB(
-                root="./data", split="test", download=False, transform=transform,
-            )
-            self._test_loader = DataLoader(
-                test_dataset, batch_size=config.BATCH_SIZE, shuffle=False,
-                num_workers=0,
-            )
+    def _load_test_loader(self) -> DataLoader:
+        transform = transforms.Compose([
+            transforms.Resize((32, 32)),
+            transforms.ToTensor(),
+            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+        ])
+        test_dataset = datasets.GTSRB(
+            root="./data", split="test", download=False,
+        )
+        images = torch.empty((len(test_dataset), 3, 32, 32), dtype=torch.float32)
+        labels = torch.empty(len(test_dataset), dtype=torch.long)
+        for index in range(len(test_dataset)):
+            image, label = test_dataset[index]
+            images[index] = transform(image)
+            labels[index] = label
 
+        logger.info(
+            "[EVAL] Cached %d test images in RAM; batch_size=%d",
+            len(test_dataset), config.EVAL_BATCH_SIZE,
+        )
+        return DataLoader(
+            TensorDataset(images, labels),
+            batch_size=config.EVAL_BATCH_SIZE,
+            shuffle=False,
+            num_workers=0,
+        )
+
+    def _evaluate_global_model(self, model: nn.Module) -> tuple[float, float]:
         model.eval()
         criterion = nn.CrossEntropyLoss()
         total_loss = 0.0
         correct = 0
         total = 0
-        with torch.no_grad():
+        with torch.inference_mode():
             for images, labels in self._test_loader:
                 outputs = model(images.to(self.device))
                 labels_on_device = labels.to(self.device)
@@ -397,58 +415,112 @@ class FLServer(BaseMQTTClient):
                 total += labels.size(0)
         return total_loss / total, correct / total
 
-    @staticmethod
-    def _log_evaluation_result(
-        future: Future[tuple[float, float]], round_number: int
-    ) -> None:
-        error = future.exception()
-        if error is not None:
-            logger.error(
-                "[ROUND %d] Global accuracy evaluation failed: %s",
-                round_number, error,
-                exc_info=(type(error), error, error.__traceback__),
+    def _schedule_global_evaluation(
+        self, round_number: int, *, force: bool = False
+    ) -> bool:
+        if not force and round_number % config.EVAL_EVERY_N_ROUNDS != 0:
+            logger.info(
+                "[EVAL] Skipping round %d; evaluating every %d rounds",
+                round_number, config.EVAL_EVERY_N_ROUNDS,
+            )
+            return False
+
+        with self._evaluation_lock:
+            if self._last_evaluated_round >= round_number:
+                return False
+            if (
+                self._evaluation_future is not None
+                and not self._evaluation_future.done()
+            ):
+                logger.warning(
+                    "[EVAL] Skipping round %d; round %d evaluation is still running",
+                    round_number, self._evaluation_round,
+                )
+                return False
+
+            evaluation_model = copy.deepcopy(self.global_model)
+            future = self._evaluation_executor.submit(
+                self._run_global_evaluation, evaluation_model, round_number
+            )
+            self._evaluation_future = future
+            self._evaluation_round = round_number
+            return True
+
+    def _run_global_evaluation(self, model: nn.Module, round_number: int) -> None:
+        try:
+            global_loss, global_accuracy = self._evaluate_global_model(model)
+        except Exception:
+            logger.exception(
+                "[ROUND %d] Global evaluation failed", round_number
             )
             return
-        global_loss, global_accuracy = future.result()
+
         logger.info(
             "[ROUND %d] global_loss=%.4f global_accuracy=%.4f",
             round_number, global_loss, global_accuracy,
         )
+        with self._evaluation_lock:
+            self._last_evaluated_round = max(
+                self._last_evaluated_round, round_number
+            )
+
+    def _shutdown_evaluations(self) -> None:
+        with self._round_lock:
+            self._shutting_down = True
+            final_round = self._latest_aggregated_round
+
+        try:
+            with self._evaluation_lock:
+                active_future = self._evaluation_future
+            if active_future is not None:
+                active_future.result()
+
+            if final_round > self._last_evaluated_round:
+                self._schedule_global_evaluation(final_round, force=True)
+                with self._evaluation_lock:
+                    final_future = self._evaluation_future
+                if final_future is not None:
+                    final_future.result()
+        finally:
+            self._evaluation_executor.shutdown(wait=True)
 
     # ------------------------------------------------------------------
     # Main loop  (also enforces aggregation timeout)
     # ------------------------------------------------------------------
     def main_loop(self) -> None:
         logger.info("[SERVER] Entering main loop")
-        while True:
-            time.sleep(5)
-            with self._round_lock:
-                if (
-                    self._active_round_id is not None
-                    and self._round_start_ts is not None
-                    and time.time() - self._round_start_ts > self.agg_timeout
-                ):
-                    received = (
-                        self._round_clients
-                        & self._update_weights.keys()
-                        & self._update_meta.keys()
-                    )
-                    if len(received) >= self.min_clients:
-                        logger.warning(
-                            "[ROUND %d] Timeout – aggregating with %d/%d updates",
-                            self.fl_round, len(received), len(self._round_clients),
+        try:
+            while True:
+                time.sleep(5)
+                with self._round_lock:
+                    if (
+                        self._active_round_id is not None
+                        and self._round_start_ts is not None
+                        and time.time() - self._round_start_ts > self.agg_timeout
+                    ):
+                        received = (
+                            self._round_clients
+                            & self._update_weights.keys()
+                            & self._update_meta.keys()
                         )
-                        self._aggregate(set(received))
-                    else:
-                        logger.warning(
-                            "[ROUND %d] Timeout – discarding round with %d/%d updates; "
-                            "%d required",
-                            self.fl_round, len(received), len(self._round_clients),
-                            self.min_clients,
-                        )
-                        self._clear_round()
-                        if len(self.active_clients) >= self.min_clients:
-                            self._start_round()
+                        if len(received) >= self.min_clients:
+                            logger.warning(
+                                "[ROUND %d] Timeout – aggregating with %d/%d updates",
+                                self.fl_round, len(received), len(self._round_clients),
+                            )
+                            self._aggregate(set(received))
+                        else:
+                            logger.warning(
+                                "[ROUND %d] Timeout – discarding round with %d/%d updates; "
+                                "%d required",
+                                self.fl_round, len(received), len(self._round_clients),
+                                self.min_clients,
+                            )
+                            self._clear_round()
+                            if len(self.active_clients) >= self.min_clients:
+                                self._start_round()
+        finally:
+            self._shutdown_evaluations()
 
 
 # ---------------------------------------------------------------------------

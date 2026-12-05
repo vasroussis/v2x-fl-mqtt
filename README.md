@@ -1,10 +1,29 @@
-# Collaborative Traffic Sign Recognition over MQTT
+# Federated Traffic Sign Recognition over MQTT
 
-A Docker Compose prototype for **Collaborative Traffic Sign Recognition under
-Dynamic Node Churn**. Connected vehicles train locally on CPU-only GTSRB
-partitions and send model updates to an RSU / regional edge server for weighted
-Federated Averaging (FedAvg). EMQX routes MQTT messages and publishes Last Will
-and Testament (LWT) messages; it does not aggregate models.
+This repository contains an executable prototype for studying federated
+learning in a small, dynamic vehicular network. Three simulated vehicles
+train local models on separate GTSRB data shards. A roadside unit (RSU)
+coordinates training rounds, aggregates the updates with Federated Averaging
+(FedAvg), and evaluates the resulting global model. EMQX provides MQTT
+messaging; it does not perform training or aggregation.
+
+The project demonstrates the end-to-end workflow and vehicle churn behavior.
+It is a local research prototype, not a production deployment or a guarantee
+of privacy: all containers can access the shared host dataset directory.
+
+## At a Glance
+
+- **Dataset:** German Traffic Sign Recognition Benchmark (GTSRB), with 43
+  classes, 26,640 training images, and 12,630 test images.
+- **Participants:** Three simulated vehicles, each assigned a deterministic,
+  disjoint shard of 8,880 training images.
+- **Coordinator:** One RSU that selects participants, distributes global
+  weights, aggregates local updates, and evaluates the global model.
+- **Transport:** EMQX broker carrying control messages and model updates over
+  MQTT.
+- **Learning method:** Synchronous FedAvg with a lightweight CNN.
+- **Churn experiments:** Gracefully stop, restart, or abruptly kill a vehicle
+  and observe how the RSU handles departures and incomplete rounds.
 
 ## Architecture
 
@@ -28,8 +47,19 @@ and Testament (LWT) messages; it does not aggregate models.
 Compose starts the broker, RSU, three vehicles, and a one-shot GTSRB
 initializer. The initializer downloads the train and test splits once into the
 shared host `./data` directory. It fetches missing test labels and repairs an
-incomplete train or test image extraction. Vehicles mount that directory
-read-only and use deterministic, non-overlapping shards of the training split.
+incomplete train or test image extraction. After full validation, it stores a
+small validation cache in `./data/gtsrb`; subsequent starts skip the per-image
+scan when the source archives, labels, and extraction directories are
+unchanged. A full check reports progress while it scans. To force a full check
+after manually changing data or suspecting corruption, stop the FL services and
+run:
+
+```powershell
+docker compose run --rm --no-deps gtsrb-init python prepare_data.py --force-verify
+```
+
+Vehicles mount the dataset read-only and use deterministic, non-overlapping
+shards of the training split.
 
 ## System Characteristics
 
@@ -69,9 +99,9 @@ Each configured vehicle trains on a deterministic, disjoint shard of the GTSRB
 training split. This is a simulation of per-vehicle data ownership, not strict
 data isolation: all containers can access the same host dataset directory, and
 the shard assignment is performed in client code. Training runs on CPU in the
-provided image; each vehicle is limited to 0.5 CPU by default and one PyTorch
-thread. The RSU evaluates the global model on the GTSRB test split after
-aggregation and logs accuracy asynchronously.
+provided image. There is no per-container CPU quota by default; PyTorch,
+OpenMP, and MKL thread counts are configurable. The RSU evaluates the global
+model asynchronously on the unaugmented GTSRB test split.
 
 ### Prototype boundaries
 
@@ -85,19 +115,37 @@ privacy or storage isolation. MQTT authentication and TLS are not configured.
 ## Quick Start
 
 Requirements: Docker Desktop with the Linux container engine and internet access
-on the first run to download the container dependencies and GTSRB.
+on the first run to download the container dependencies and GTSRB. Run these
+commands from the repository root:
 
 ```powershell
 docker compose up --build
 ```
 
-The initial image build and GTSRB download may take several minutes. Inspect
-service status and structured logs with:
+The first dataset validation checks every extracted image and may take several
+minutes on a Windows bind mount; it reports progress. After successful
+validation, a cache in `data/gtsrb` lets later initializations skip that
+per-image scan when the dataset metadata is unchanged. The RSU and vehicles
+start after the one-shot initializer completes.
+
+In another PowerShell terminal, check service status and follow logs:
 
 ```powershell
 docker compose ps
 docker compose logs -f rsu-server vehicle-1 vehicle-2 vehicle-3
 ```
+
+For a smoke test, confirm that the broker is healthy, all three vehicles and
+the RSU are `Up`, the RSU logs client updates and FedAvg aggregation, and
+numeric global loss and accuracy are eventually reported. To follow only
+evaluated metrics from the current container's available logs:
+
+```powershell
+docker compose logs -f rsu-server |
+  Select-String 'global_loss=\d+(\.\d+)?\s+global_accuracy=\d+(\.\d+)?'
+```
+
+Press `Ctrl+C` to stop following logs; this does not stop the containers.
 
 If GTSRB initialization reports an incomplete dataset, stop FL services, remove
 only the cached GTSRB directory, and initialize it again:
@@ -105,14 +153,21 @@ only the cached GTSRB directory, and initialize it again:
 ```powershell
 docker compose stop rsu-server vehicle-1 vehicle-2 vehicle-3
 Remove-Item -LiteralPath .\data\gtsrb -Recurse -Force
-docker compose run --rm gtsrb-init
+docker compose run --rm --no-deps gtsrb-init
 docker compose up -d --force-recreate rsu-server vehicle-1 vehicle-2 vehicle-3
 ```
 
-The initializer verifies all 43 training classes and 26,640 training images
-before the FL services start. Removing the dataset directory deletes its local
-archives and extracted images; initialization downloads them again as needed.
-Restarting the RSU also resets the in-memory global model.
+For a full integrity check without deleting the dataset, stop the FL services
+and run:
+
+```powershell
+docker compose run --rm --no-deps gtsrb-init python prepare_data.py --force-verify
+```
+
+The initializer repairs incomplete extractions when possible. Removing
+`data/gtsrb` deletes its local archives and extracted images; initialization
+downloads them again as needed. Restarting the RSU resets the in-memory global
+model because model checkpoints are not persisted.
 
 Open the EMQX dashboard at <http://localhost:18083>. Dashboard credentials are
 configured in `.env`.
@@ -190,6 +245,58 @@ If `round_timeout_sec` elapses, the RSU aggregates complete updates if the
 minimum number of vehicles has responded; otherwise it discards the round and
 waits for sufficient participation.
 
+For a cohort of clients \(C_t\), the RSU uses the number of local training
+examples \(n_i\) to weight each submitted model:
+
+```text
+w(t+1) = sum(i in C_t) [ n_i / sum(j in C_t) n_j ] * w(i, t+1)
+```
+
+Evaluation runs on a background worker. To prevent a slow evaluator from
+building an unbounded queue of model snapshots, the RSU skips a due evaluation
+if another is still running. Skipped rounds are logged; the latest aggregated
+round is evaluated on graceful RSU shutdown if it has not already been
+evaluated.
+
+## Example Run and Results
+
+The following screenshots document one local run on **5 December 2026**. They
+are operational evidence from that run, not benchmark guarantees. Accuracy
+and timing can vary with hardware, software versions, and configuration.
+This single run demonstrates system operation; it is not a statistically
+controlled comparison. Stronger performance claims should use repeated runs
+and suitable baselines.
+
+The global metrics are calculated on the GTSRB test split, not on the clients'
+training batches. In this example, global test accuracy increased from 35.00%
+in round 1 to 92.34% in round 13:
+
+| Round | Global test loss | Global test accuracy |
+|---:|---:|---:|
+| 1 | 2.1001 | 35.00% |
+| 5 | 0.5141 | 84.27% |
+| 10 | 0.3123 | 91.10% |
+| 13 | 0.2769 | 92.34% |
+
+![Global test loss and accuracy logged across training rounds](docs/images/global-evaluation.png)
+
+*Figure 1. Global evaluation metrics from rounds 1–12. The round 13 result is
+visible in Figure 2.*
+
+![Round lifecycle showing model distribution, local training, client updates, aggregation, and round 13 evaluation](docs/images/round-lifecycle.png)
+
+*Figure 2. Example round lifecycle. Three vehicles each contribute 8,880
+examples; round 14 is shown in progress.*
+
+![Docker Compose containers showing the RSU and three vehicles running and the broker healthy](docs/images/docker-containers.png)
+
+*Figure 3. Service status during the example run.*
+
+![Docker resource usage snapshot during local vehicle training](docs/images/resource-usage.png)
+
+*Figure 4. Host-specific Docker CPU and memory snapshot during training; these
+values are illustrative, not controlled performance measurements.*
+
 ## Configuration and Logs
 
 Configuration is centralized in `config.py` and may be overridden by
@@ -202,16 +309,21 @@ environment variables in `.env`.
 | `MIN_LOCAL_SAMPLES` | `100` | Minimum vehicle shard size accepted at join |
 | `ROUND_TIMEOUT_SEC` | `900` | Maximum wait for a round |
 | `LOCAL_EPOCHS` | `2` | Local training passes per round |
-| `BATCH_SIZE` | `64` | Training and evaluation batch size |
+| `BATCH_SIZE` | `64` | Local training batch size |
 | `LEARNING_RATE` | `0.01` | SGD learning rate |
 | `MOMENTUM` | `0.9` | SGD momentum |
 | `WEIGHT_DECAY` | `0.0001` | SGD L2 regularization |
 | `PARTITION_SEED` | `42` | Reproducible dataset partition seed |
+| `EVAL_EVERY_N_ROUNDS` | `1` | Evaluate every Nth completed round; latest completed round is evaluated on graceful shutdown |
+| `EVAL_BATCH_SIZE` | `256` | Batch size for cached test-set evaluation |
 
 Logs include timestamps, vehicle join/leave/LWT events, active vehicle IDs,
 round numbers, completion duration, global loss, and global accuracy. FL
 containers are not CPU-quota-limited by default; their PyTorch/OpenMP thread
-count is controlled by `TORCH_NUM_THREADS`.
+count is controlled by `TORCH_NUM_THREADS`. The RSU caches the preprocessed
+test split in RAM at startup. If an evaluation is already running, a due
+evaluation is skipped rather than queued, bounding evaluation model snapshots
+to one in-flight copy; skipped rounds are marked in the RSU logs.
 
 ## Local Prototype Security
 
