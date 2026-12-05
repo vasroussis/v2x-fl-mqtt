@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1680 560" role="img" aria-labelledby="title description">
+  <title id="title">Federated traffic sign recognition architecture</title>
+  <desc id="description">Three vehicle clients train on separate GTSRB shards and exchange messages through EMQX with the RSU. The RSU aggregates updates and evaluates on the GTSRB test split.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 Z" fill="#334155"/>
+    </marker>
+    <style>
+      text { font-family: "Segoe UI", Arial, sans-serif; fill: #172033; }
+      .title { font-size: 22px; font-weight: 600; }
+      .body { font-size: 18px; }
+      .label { font-size: 14px; fill: #334155; }
+      .flow { fill: none; stroke: #334155; stroke-width: 2.5; marker-end: url(#arrow); }
+      .box { stroke: #64748b; stroke-width: 2; rx: 12; }
+    </style>
+  </defs>
+
+  <rect width="1680" height="560" fill="#f8fafc"/>
+
+  <rect class="box" x="40" y="200" width="240" height="160" fill="#ffffff"/>
+  <text class="title" x="160" y="242" text-anchor="middle">Shared GTSRB data</text>
+  <text class="body" x="160" y="280" text-anchor="middle">Training: 26,640 images</text>
+  <text class="body" x="160" y="312" text-anchor="middle">Test: 12,630 images</text>
+  <text class="label" x="160" y="340" text-anchor="middle">host data directory</text>
+
+  <rect x="420" y="110" width="320" height="330" rx="14" fill="#fffbeb" stroke="#a78bfa" stroke-width="2"/>
+  <text class="title" x="580" y="145" text-anchor="middle">Vehicle clients</text>
+  <rect class="box" x="450" y="170" width="260" height="68" fill="#eef2ff"/>
+  <text class="title" x="580" y="199" text-anchor="middle">vehicle-1</text>
+  <text class="body" x="580" y="224" text-anchor="middle">training shard 0</text>
+  <rect class="box" x="450" y="260" width="260" height="68" fill="#eef2ff"/>
+  <text class="title" x="580" y="289" text-anchor="middle">vehicle-2</text>
+  <text class="body" x="580" y="314" text-anchor="middle">training shard 1</text>
+  <rect class="box" x="450" y="350" width="260" height="68" fill="#eef2ff"/>
+  <text class="title" x="580" y="379" text-anchor="middle">vehicle-3</text>
+  <text class="body" x="580" y="404" text-anchor="middle">training shard 2</text>
+
+  <rect class="box" x="900" y="205" width="260" height="160" fill="#eff6ff"/>
+  <text class="title" x="1030" y="258" text-anchor="middle">EMQX broker</text>
+  <text class="body" x="1030" y="294" text-anchor="middle">MQTT message routing</text>
+  <text class="label" x="1030" y="328" text-anchor="middle">no training or aggregation</text>
+
+  <rect class="box" x="1370" y="190" width="270" height="180" fill="#f5f3ff"/>
+  <text class="title" x="1505" y="234" text-anchor="middle">RSU server</text>
+  <text class="body" x="1505" y="270" text-anchor="middle">round coordination</text>
+  <text class="body" x="1505" y="302" text-anchor="middle">FedAvg aggregation</text>
+  <text class="body" x="1505" y="334" text-anchor="middle">global evaluation</text>
+
+  <path class="flow" d="M280 250 H420"/>
+  <text class="label" x="350" y="235" text-anchor="middle">training shards</text>
+
+  <path class="flow" d="M740 250 H900"/>
+  <text class="label" x="820" y="234" text-anchor="middle">join + updates</text>
+  <path class="flow" d="M900 320 H740"/>
+  <text class="label" x="820" y="345" text-anchor="middle">RSU broadcasts</text>
+
+  <path class="flow" d="M1160 250 H1370"/>
+  <text class="label" x="1265" y="234" text-anchor="middle">client messages</text>
+  <path class="flow" d="M1370 320 H1160"/>
+  <text class="label" x="1265" y="345" text-anchor="middle">RSU broadcasts</text>
+
+  <path class="flow" d="M280 310 V490 H1505 V370"/>
+  <text class="label" x="900" y="480" text-anchor="middle">test split used for global evaluation</text>
+</svg>

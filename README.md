@@ -27,33 +27,11 @@ of privacy: all containers can access the shared host dataset directory.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    Data["Shared GTSRB data<br/>training split + test split"]
+![Architecture diagram showing GTSRB data, the three vehicle shards, EMQX message routing, and the RSU](docs/images/architecture.svg)
 
-    subgraph Vehicles["Vehicle clients"]
-        V1["vehicle-1<br/>shard 0"]
-        V2["vehicle-2<br/>shard 1"]
-        V3["vehicle-3<br/>shard 2"]
-    end
-
-    Broker["EMQX broker<br/>MQTT transport"]
-    RSU["RSU server<br/>round coordination · FedAvg · evaluation"]
-
-    Data -->|"local training shard"| V1
-    Data -->|"local training shard"| V2
-    Data -->|"local training shard"| V3
-    Data -->|"test split"| RSU
-
-    V1 -->|"join · local update"| Broker
-    V2 -->|"join · local update"| Broker
-    V3 -->|"join · local update"| Broker
-    Broker -->|"routes client messages"| RSU
-    RSU -->|"requirements · global weights"| Broker
-    Broker -->|"routes global messages"| V1
-    Broker -->|"routes global messages"| V2
-    Broker -->|"routes global messages"| V3
-```
+*Figure. Training shards are used by the vehicles; the RSU evaluates on the
+test split. Client updates and RSU broadcasts pass through EMQX, which only
+routes MQTT messages.*
 
 Compose starts the broker, RSU, three vehicles, and a one-shot GTSRB
 initializer. The initializer downloads the train and test splits once into the
